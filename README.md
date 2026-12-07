@@ -53,6 +53,7 @@ As linhas cheias (`───▶`) são o **fluxo de dados**; as pontilhadas (`�
 | Persistência | `app/database.py` | Única porta de acesso ao SQLite: schema, índices, validação de entrada, consultas agregadas e health check. |
 | Processamento / API | `app/main.py` | Expõe as agregações via REST com contratos Pydantic e documentação OpenAPI automática. |
 | Visualização | `app/dashboard.py` | Painel em tempo real com auto-refresh, consumindo a API (com fallback para leitura direta do banco). |
+| Alerta de latência | `app/latency_anomaly.py` | Janela deslizante `deque(maxlen=N)` que marca latência acima de média + k desvios. Sem I/O: producer e dashboard reutilizam o mesmo componente. |
 | Tracing distribuído | `app/tracing.py` | Setup único do OpenTelemetry: `TracerProvider`, exportação OTLP para o Jaeger, instrumentações automáticas (FastAPI, `sqlite3`, `requests`) e `flush`/`shutdown` explícitos. |
 | Qualidade | `tests/` | Testes unitários da persistência e testes de integração dos endpoints. |
 
@@ -65,6 +66,7 @@ As linhas cheias (`───▶`) são o **fluxo de dados**; as pontilhadas (`�
 - **Banco configurável** por `TELEMETRY_DB_PATH` ou por `database.configure_database()`, o que permite testes isolados em arquivos temporários.
 - **Tracing opcional, idempotente e não intrusivo.** O setup fica todo em `app/tracing.py` e obedece a três regras: (1) um **kill switch** (`TELEMETRY_TRACING_ENABLED=false`) transforma a configuração em no-op — é assim que a suíte de testes roda sem abrir conexão de rede; (2) **idempotência** por estado de módulo protegido com `threading.Lock`, porque `trace.set_tracer_provider()` é one-shot e o Streamlit re-executa o script a cada rerun enquanto o `uvicorn --reload` reimporta a aplicação; (3) **falha de exportação nunca derruba a aplicação** — com o Jaeger fora do ar, o único efeito visível é uma linha de log `Failed to export traces`, e API, producer e painel continuam respondendo normalmente.
 - **Cursores explícitos no SQLite.** A instrumentação DBAPI do OpenTelemetry envolve `connection.cursor()`, não o atalho `connection.execute()`. As consultas de dados usam cursor explícito justamente para que o SQL apareça como span; o `check_health()` mantém o atalho de propósito, para não poluir o trace com o `/health` chamado a cada rerun do painel.
+- **Alerta de latência em janela fixa.** As últimas N latências ficam num `collections.deque(maxlen=N)`. Entrar com a amostra nova e expulsar a mais antiga é O(1). O alerta e a forma de configurá-lo estão na seção 4.5.
 
 ### Modelo de dados — tabela `telemetry_logs`
 
@@ -137,6 +139,9 @@ Opções disponíveis:
 | `--max-events` | `0` | Limite total de eventos (`0` = indefinido). |
 | `--db` | `./telemetry.db` | Caminho alternativo do arquivo SQLite. |
 | `--seed` | — | Semente aleatória para simulação reproduzível. |
+| `--latency-window` | `20` | N: amostras da janela deslizante de latência (`deque(maxlen=N)`). |
+| `--latency-k` | `3` | Alerta quando a latência passa de média + k desvios da janela. |
+| `--latency-min-samples` | N | Amostras de aquecimento antes do primeiro alerta. |
 
 ```powershell
 # Exemplo: popular rapidamente 300 eventos para ver o dashboard com dados
@@ -195,9 +200,9 @@ streamlit run app/dashboard.py
 Painel em <http://localhost:8501> com:
 
 - **KPIs no topo:** Total de Requisições, Latência Média (ms), Taxa de Erro (%) e Latência Máxima (ms).
-- **Gráfico de linha** da latência ao longo do tempo, com média móvel e marcação em vermelho (`x`) dos eventos com falha.
+- **Gráfico de linha** da latência ao longo do tempo, com média móvel, o limiar da janela deslizante e marcação em vermelho (`x`) dos eventos com falha. Latências anômalas aparecem como losangos.
 - **Tabela de alertas** com as linhas de `error_flag == 1` destacadas em vermelho, e filtro opcional "apenas falhas".
-- **Sidebar:** fonte de dados (API ou banco), janela de análise, volume de registros, atualização automática e intervalo de refresh.
+- **Sidebar:** fonte de dados (API ou banco), janela de análise, volume de registros, N e k do alerta de latência, atualização automática e intervalo de refresh.
 
 Se a API estiver fora do ar, o dashboard avisa e passa a ler o SQLite diretamente. Para apontar para outro host da API:
 
@@ -205,6 +210,32 @@ Se a API estiver fora do ar, o dashboard avisa e passa a ler o SQLite diretament
 $env:TELEMETRY_API_URL = "http://127.0.0.1:9000"
 streamlit run app/dashboard.py
 ```
+
+### 4.5. Alerta de anomalia de latência (janela deslizante)
+
+O gráfico já desenha uma média móvel curta para suavizar a série. O alerta é um detector à parte, em `app/latency_anomaly.py`, reutilizado pelo producer e pelo dashboard. Ele guarda as últimas **N** latências e marca a observação nova quando ela fica acima de `média + k × desvio padrão` dessa janela.
+
+A janela é um `collections.deque(maxlen=N)`. Com `maxlen`, o `append` da amostra nova **descarta a mais antiga em O(1)**: não desloca os outros itens e não realoca um array. É a fila de capacidade fixa — a estrutura clássica de janela deslizante. A média e o desvio são recalculados sobre os N pontos (a conta em si é O(N)); o que o deque garante em O(1) é a entrada e a saída da amostra. Para uma janela curta de latências, isso fica simples o bastante para discutir numa entrevista sem esconder o custo.
+
+Regras do detector:
+
+- A amostra nova é comparada com a janela **antes** de entrar nela, então o próprio pico não eleva o limiar que o julga.
+- **Aquecimento.** Enquanto a janela tiver menos de `min_samples` observações, o detector só acumula e não alerta. O padrão é `min_samples = N` (a janela cheia): desvio com uma ou duas amostras não é sinal.
+- O desvio é o populacional (`statistics.pstdev`): a janela é o conjunto recente, e uma janela constante tem desvio 0. Qualquer valor acima dessa média constante dispara; um valor igual à média não dispara.
+- Quando o pico envelhece e sai pelo `maxlen`, um patamar novo e estável deixa de ser anômalo. A janela acompanha o regime recente.
+
+Onde o alerta aparece:
+
+- **Producer.** Cada evento gravado passa por `observe`. Fora do aquecimento, uma anomalia vira uma linha `WARNING` (`ALERTA latencia anomala`) e o atributo de span `telemetry.latency_anomaly` (mais `telemetry.latency_threshold_ms` quando o limiar existe). O resumo da sessão conta quantas anomalias saíram.
+- **Dashboard.** A série carregada é reexecutada num detector novo (a janela é a série visível, não o estado do producer). O gráfico mostra o limiar pontilhado e um losango em cada anomalia. N e k ficam na sidebar; o aquecimento segue `TELEMETRY_LATENCY_MIN_SAMPLES`.
+
+| Controle | Padrão | Onde |
+|---|---|---|
+| N (`window_size`) | `20` | `TELEMETRY_LATENCY_WINDOW_SIZE`, `--latency-window`, sidebar |
+| k | `3` | `TELEMETRY_LATENCY_K`, `--latency-k`, sidebar |
+| Aquecimento (`min_samples`) | N | `TELEMETRY_LATENCY_MIN_SAMPLES`, `--latency-min-samples` |
+
+O alerta olha latência, qualquer que seja o status HTTP: um `200` lento pode disparar, e a tabela de falhas continua listando `error_flag = 1`.
 
 ---
 
@@ -236,7 +267,7 @@ Nada muda na forma de executar: suba o Jaeger e rode os três processos como de 
 
 | Processo | `service.name` | O que você vê no Jaeger |
 |---|---|---|
-| `app/producer.py` | `telemetry-producer` | Span `producer.gerar_evento` por evento, com os atributos `telemetry.service_name`, `telemetry.latency_ms`, `telemetry.status_code`, `telemetry.error_flag` e `telemetry.event_id`, e o `INSERT` do SQLite como span filho. |
+| `app/producer.py` | `telemetry-producer` | Span `producer.gerar_evento` por evento, com os atributos `telemetry.service_name`, `telemetry.latency_ms`, `telemetry.status_code`, `telemetry.error_flag`, `telemetry.event_id` e `telemetry.latency_anomaly` (mais `telemetry.latency_threshold_ms` quando o limiar existe), e o `INSERT` do SQLite como span filho. |
 | `app/main.py` | `telemetry-api` | Span por requisição (`GET /metrics/summary`, `GET /health`, ...) com o `SELECT` do SQLite como span filho. |
 | `app/dashboard.py` | `telemetry-dashboard` | Span `dashboard.atualizar_painel` envolvendo as duas cargas de dados, com os spans `GET` do cliente HTTP abaixo dele. |
 
@@ -300,6 +331,7 @@ Cobertura funcional dos testes:
 | `tests/test_database.py` | Criação e idempotência do schema, contrato de colunas, inserção e leitura, derivação de `error_flag`, rejeição de dados inválidos, ordenação, limites, agregações, janela temporal, alertas, health check e encapsulamento de erros em `DatabaseError`. |
 | `tests/test_api.py` | `/health` (200 e 503 degradado), `/metrics/summary` (cálculo, banco vazio, janela temporal, validação 422), `/metrics/recent` (contrato, ordenação, limite padrão de 50, validação), `/metrics/alerts` e a documentação OpenAPI/Swagger. |
 | `tests/test_tracing.py` | Com o kill switch ligado, o setup de tracing é no-op: nenhum provider é criado, os spans não gravam e `flush`/`shutdown` não levantam exceção. |
+| `tests/test_latency_anomaly.py` | Aquecimento sem alerta, descarte do `deque(maxlen=N)`, valor normal contra anomalia, e configuração de N, k e aquecimento (construtor, ambiente e flags do producer). |
 
 A suíte **não emite spans pela rede**: `tests/conftest.py` liga o kill switch antes de qualquer `import app`, então nenhum teste depende do Jaeger estar no ar.
 
@@ -315,6 +347,9 @@ A suíte **não emite spans pela rede**: `tests/conftest.py` liga o kill switch 
 | `TELEMETRY_TRACING_ENABLED` | `true` | producer, API, dashboard, testes | Kill switch do projeto. Com `false`/`0`/`no`/`off` o setup de tracing é no-op. |
 | `OTEL_SDK_DISABLED` | *(vazio)* | producer, API, dashboard, testes | Kill switch padrão do OpenTelemetry, respeitado como alternativa: `true` também desliga o tracing. |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `5` | producer, API, dashboard | Timeout do exporter, em segundos. Curto de propósito, para que o `flush` do shutdown não prenda o processo quando o Jaeger está fora. |
+| `TELEMETRY_LATENCY_WINDOW_SIZE` | `20` | producer, dashboard | N: capacidade da janela deslizante de latência (`deque(maxlen=N)`). |
+| `TELEMETRY_LATENCY_K` | `3` | producer, dashboard | Sensibilidade do alerta: limiar = média + k × desvio da janela. |
+| `TELEMETRY_LATENCY_MIN_SAMPLES` | N | producer, dashboard | Amostras de aquecimento antes do primeiro alerta. Omitida, acompanha N. |
 
 ---
 
@@ -328,12 +363,14 @@ telemetry-observability-pipeline/
 │   ├── producer.py       # Gerador contínuo de eventos (2s), shutdown gracioso
 │   ├── main.py           # API FastAPI: /metrics/summary, /metrics/recent, /health
 │   ├── dashboard.py      # Painel Streamlit com KPIs, gráfico e alertas
+│   ├── latency_anomaly.py # Janela deslizante (deque) de anomalia de latência
 │   └── tracing.py        # Setup do OpenTelemetry (OTLP -> Jaeger), kill switch
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py       # Desliga o tracing na suíte (nenhum span pela rede)
 │   ├── test_database.py  # Testes unitários de inserção e consulta
 │   ├── test_api.py       # Testes dos endpoints da API
+│   ├── test_latency_anomaly.py  # Aquecimento, maxlen, anomalia e config
 │   └── test_tracing.py   # Garante que o setup de tracing é no-op desligado
 ├── .gitignore
 ├── requirements.txt
