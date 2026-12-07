@@ -8,7 +8,9 @@ Consome as metricas de duas formas selecionaveis na barra lateral:
 Conteudo do painel:
     1. KPIs: total de requisicoes, latencia media (ms) e taxa de erro (%).
     2. Grafico de linha da latencia ao longo do tempo (com media movel).
-    3. Tabela de alertas destacando em vermelho os eventos com error_flag = 1.
+    3. Anomalias de latencia: janela deslizante (deque de N amostras) marca o
+       ponto que passa de media + k * desvio, com aquecimento antes de alertar.
+    4. Tabela de alertas destacando em vermelho os eventos com error_flag = 1.
 
 Execucao:
     streamlit run app/dashboard.py
@@ -34,6 +36,7 @@ if __package__ in (None, ""):  # pragma: no cover - conveniencia de execucao
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app import database, tracing  # noqa: E402  (import apos ajuste de sys.path)
+from app.latency_anomaly import LatencyAlertConfig, LatencyAnomalyDetector  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Configuracao geral
@@ -284,13 +287,56 @@ def render_kpis(resumo: dict[str, Any]) -> None:
     )
 
 
-def render_latency_chart(frame: pd.DataFrame) -> None:
-    """Desenha o grafico de linha da latencia ao longo do tempo."""
+def _rotulo_desvios(k: float) -> str:
+    """Texto de k para a legenda: '1 desvio' ou '3 desvios'."""
+    unidade = "desvio" if k == 1 else "desvios"
+    return f"{k:g} {unidade}"
+
+
+def _classificar_latencias(
+    valores: pd.Series,
+    config: LatencyAlertConfig,
+) -> tuple[list[bool], list[float | None]]:
+    """Reexecuta o detector sobre a serie, da mais antiga para a mais nova.
+
+    Um valor ausente nao entra na janela e nao gera alerta. Cada refresh do
+    painel cria um detector novo: a janela e a propria serie carregada, nao
+    o estado do producer.
+    """
+    detector = LatencyAnomalyDetector(config)
+    flags: list[bool] = []
+    limiares: list[float | None] = []
+    for bruto in valores:
+        if pd.isna(bruto):
+            flags.append(False)
+            limiares.append(None)
+            continue
+        decisao = detector.observe(float(bruto))
+        flags.append(decisao.anomalous)
+        limiares.append(decisao.threshold_ms)
+    return flags, limiares
+
+
+def render_latency_chart(
+    frame: pd.DataFrame,
+    alert_config: LatencyAlertConfig | None = None,
+) -> None:
+    """Desenha o grafico de linha da latencia ao longo do tempo.
+
+    Alem da media movel (suavizacao visual), marca as anomalias da janela
+    deslizante: latencia acima de media + k * desvio das ultimas N amostras.
+    """
     st.subheader("Latencia ao longo do tempo")
 
     if frame.empty:
         st.info("Sem dados de telemetria. Inicie o producer: `python -m app.producer`.")
         return
+
+    config = alert_config if alert_config is not None else LatencyAlertConfig.from_env()
+    marcado = frame.copy()
+    flags, limiares = _classificar_latencias(marcado["latency_ms"], config)
+    marcado["latency_anomaly"] = flags
+    marcado["latency_threshold_ms"] = limiares
 
     figura = go.Figure()
 
@@ -320,8 +366,22 @@ def render_latency_chart(frame: pd.DataFrame) -> None:
             )
         )
 
+    # Limiar da janela deslizante. Durante o aquecimento o valor e ausente
+    # e a linha fica interrompida de proposito.
+    figura.add_trace(
+        go.Scatter(
+            x=marcado["timestamp"],
+            y=marcado["latency_threshold_ms"],
+            mode="lines",
+            name=f"Limiar (media + {_rotulo_desvios(config.k)})",
+            line={"color": "#8E44AD", "width": 1.5, "dash": "dot"},
+            connectgaps=False,
+            hovertemplate="limiar %{y:.2f} ms<extra></extra>",
+        )
+    )
+
     # Destaque dos eventos com falha sobre a linha de latencia.
-    falhas = frame[frame["error_flag"] == 1]
+    falhas = marcado[marcado["error_flag"] == 1]
     if not falhas.empty:
         figura.add_trace(
             go.Scatter(
@@ -337,6 +397,19 @@ def render_latency_chart(frame: pd.DataFrame) -> None:
             )
         )
 
+    anomalias = marcado[marcado["latency_anomaly"]]
+    if not anomalias.empty:
+        figura.add_trace(
+            go.Scatter(
+                x=anomalias["timestamp"],
+                y=anomalias["latency_ms"],
+                mode="markers",
+                name="Anomalia de latencia",
+                marker={"size": 12, "color": "#8E44AD", "symbol": "diamond"},
+                hovertemplate="%{x|%H:%M:%S}<br>%{y:.2f} ms<br>anomalia<extra></extra>",
+            )
+        )
+
     figura.update_layout(
         height=420,
         margin={"l": 10, "r": 10, "t": 30, "b": 10},
@@ -348,6 +421,20 @@ def render_latency_chart(frame: pd.DataFrame) -> None:
 
     # `width="stretch"` substitui o antigo `use_container_width=True`.
     st.plotly_chart(figura, width="stretch")
+
+    total_anomalias = int(marcado["latency_anomaly"].sum())
+    st.caption(
+        "Anomalia (losango): latencia acima da media + "
+        f"{_rotulo_desvios(config.k)} da janela deslizante "
+        f"(deque de {config.window_size} amostras, "
+        f"aquecimento de {config.min_samples}). "
+        f"{total_anomalias} ponto(s) na serie carregada."
+    )
+    if total_anomalias:
+        st.warning(
+            f"{total_anomalias} latencia(s) fora da janela recente "
+            f"(media + {_rotulo_desvios(config.k)}, N={config.window_size})."
+        )
 
 
 def _destacar_falhas(linha: pd.Series) -> list[str]:
@@ -448,6 +535,47 @@ def main() -> None:
         )
 
         st.divider()
+        st.subheader("Alerta de latencia")
+        alerta_base = LatencyAlertConfig.from_env()
+        # O widget limita N para o grafico continuar legivel. O producer
+        # aceita qualquer N >= 2 pela CLI ou pelo ambiente.
+        janela_alerta = int(
+            st.number_input(
+                "Janela N (amostras)",
+                min_value=2,
+                max_value=500,
+                value=min(500, max(2, int(alerta_base.window_size))),
+                step=1,
+                key="latency_window",
+                help=(
+                    "Capacidade do deque. A amostra mais antiga sai em O(1) "
+                    "quando a janela enche."
+                ),
+            )
+        )
+        k_alerta = float(
+            st.number_input(
+                "Sensibilidade k (desvios)",
+                min_value=0.0,
+                max_value=20.0,
+                value=min(20.0, max(0.0, float(alerta_base.k))),
+                step=0.5,
+                key="latency_k",
+                help="Alerta quando a latencia passa de media + k * desvio da janela.",
+            )
+        )
+        aquecimento = min(int(alerta_base.min_samples or janela_alerta), janela_alerta)
+        alert_config = LatencyAlertConfig(
+            window_size=janela_alerta,
+            k=k_alerta,
+            min_samples=aquecimento,
+        )
+        st.caption(
+            f"Aquecimento: {aquecimento} amostras antes do primeiro alerta. "
+            "Ajuste fino por TELEMETRY_LATENCY_MIN_SAMPLES."
+        )
+
+        st.divider()
         auto_refresh = st.toggle("Atualizacao automatica", value=True, key="auto_refresh")
         intervalo = st.slider(
             "Intervalo de atualizacao (s)",
@@ -491,7 +619,7 @@ def main() -> None:
     # ------------------------------ Layout ---------------------------------
     render_kpis(resumo)
     st.divider()
-    render_latency_chart(eventos)
+    render_latency_chart(eventos, alert_config=alert_config)
     st.divider()
     render_alerts_table(eventos, apenas_falhas=apenas_falhas)
 
