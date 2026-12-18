@@ -36,6 +36,12 @@ if __package__ in (None, ""):  # pragma: no cover - conveniencia de execucao
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app import database, tracing  # noqa: E402  (import apos ajuste de sys.path)
+from app.latency_anomaly import (  # noqa: E402
+    DEFAULT_K,
+    DEFAULT_WINDOW_SIZE,
+    LatencyAlertConfig,
+    LatencyAnomalyDetector,
+)
 
 logger = logging.getLogger("producer")
 
@@ -70,6 +76,7 @@ class ProducerStats:
     total: int = 0
     errors: int = 0
     failed_writes: int = 0
+    anomalies: int = 0
     latencies: list[float] = field(default_factory=list)
     started_at: float = field(default_factory=time.monotonic)
 
@@ -152,6 +159,7 @@ def run(
     interval: float = DEFAULT_INTERVAL_SECONDS,
     batch_size: int = 1,
     max_events: int = 0,
+    alert_config: LatencyAlertConfig | None = None,
 ) -> ProducerStats:
     """Executa o loop de producao de telemetria.
 
@@ -159,12 +167,17 @@ def run(
         interval: pausa em segundos entre os ciclos de geracao.
         batch_size: quantidade de eventos gerados por ciclo.
         max_events: limite total de eventos (0 = executar indefinidamente).
+        alert_config: janela N, sensibilidade k e aquecimento do alerta de
+            latencia. Quando `None`, le as variaveis de ambiente (ou o padrao).
 
     Returns:
         `ProducerStats` com o resumo da sessao (mesmo apos Ctrl+C).
     """
     database.init_db()
     stats = ProducerStats()
+    # Um detector por sessao: a janela deslizante acompanha o trafego recente
+    # deste processo e morre com ele. Nao e persistida.
+    detector = LatencyAnomalyDetector(alert_config)
     # Sem provider configurado este tracer e no-op: o loop nao muda de forma.
     tracer = tracing.get_tracer("app.producer")
 
@@ -175,6 +188,12 @@ def run(
         interval,
         batch_size,
         limite,
+    )
+    logger.info(
+        "Alerta de latencia | N=%d | k=%g | aquecimento=%s",
+        detector.config.window_size,
+        detector.config.k,
+        detector.config.min_samples,
     )
     logger.info("Pressione Ctrl+C para encerrar de forma graciosa.")
 
@@ -224,9 +243,18 @@ def run(
 
                     span.set_attribute(tracing.ATTR_EVENT_ID, event_id)
 
+                    latency_ms = float(event["latency_ms"])  # type: ignore[arg-type]
+                    # Julga contra a janela atual e so depois a amostra entra nela.
+                    decision = detector.observe(latency_ms)
+                    span.set_attribute(tracing.ATTR_LATENCY_ANOMALY, decision.anomalous)
+                    if decision.threshold_ms is not None:
+                        span.set_attribute(
+                            tracing.ATTR_LATENCY_THRESHOLD_MS, decision.threshold_ms
+                        )
+
                 stats.total += 1
                 stats.errors += int(event["error_flag"])  # type: ignore[arg-type]
-                stats.latencies.append(float(event["latency_ms"]))  # type: ignore[arg-type]
+                stats.latencies.append(latency_ms)
 
                 nivel = logging.WARNING if event["error_flag"] else logging.INFO
                 logger.log(
@@ -235,9 +263,28 @@ def run(
                     event_id,
                     event["service_name"],
                     event["status_code"],
-                    event["latency_ms"],
+                    latency_ms,
                     "[FALHA]" if event["error_flag"] else "[OK]",
                 )
+                if (
+                    decision.anomalous
+                    and decision.threshold_ms is not None
+                    and decision.mean_ms is not None
+                    and decision.stddev_ms is not None
+                    and decision.z_score is not None
+                ):
+                    stats.anomalies += 1
+                    logger.warning(
+                        "ALERTA latencia anomala: %.2fms > limiar %.2fms "
+                        "(media=%.2f desvio=%.2f z=%s N=%d k=%g)",
+                        decision.latency_ms,
+                        decision.threshold_ms,
+                        decision.mean_ms,
+                        decision.stddev_ms,
+                        f"{decision.z_score:.2f}",
+                        detector.config.window_size,
+                        detector.config.k,
+                    )
 
             if max_events <= 0 or stats.total < max_events:
                 time.sleep(interval)
@@ -265,6 +312,7 @@ def _print_summary(stats: ProducerStats) -> None:
     logger.info("  Falhas (error_flag=1) : %d (%.2f%%)", stats.errors, stats.error_rate)
     logger.info("  Escritas descartadas .: %d", stats.failed_writes)
     logger.info("  Latencia media .......: %.2f ms", stats.avg_latency)
+    logger.info("  Anomalias de latencia : %d", stats.anomalies)
     logger.info("  Duracao ..............: %.1f s", stats.elapsed)
     logger.info("-" * 62)
 
@@ -307,12 +355,44 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Semente aleatoria para tornar a simulacao reproduzivel.",
     )
+    parser.add_argument(
+        "--latency-window",
+        type=int,
+        default=None,
+        help=(
+            "N: amostras da janela deslizante de latencia "
+            f"(padrao: {DEFAULT_WINDOW_SIZE}, ou a variavel de ambiente)."
+        ),
+    )
+    parser.add_argument(
+        "--latency-k",
+        type=float,
+        default=None,
+        help=(
+            "k: alerta acima de media + k * desvio da janela "
+            f"(padrao: {DEFAULT_K:g}, ou a variavel de ambiente)."
+        ),
+    )
+    parser.add_argument(
+        "--latency-min-samples",
+        type=int,
+        default=None,
+        help="Amostras de aquecimento antes de alertar (padrao: N).",
+    )
     args = parser.parse_args(argv)
 
     if args.interval < 0:
         parser.error("--interval nao pode ser negativo.")
     if args.batch < 1:
         parser.error("--batch deve ser >= 1.")
+    try:
+        args.alert_config = LatencyAlertConfig.resolve(
+            window_size=args.latency_window,
+            k=args.latency_k,
+            min_samples=args.latency_min_samples,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     return args
 
 
@@ -351,7 +431,12 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, AttributeError, OSError):  # pragma: no cover
         pass  # sinal indisponivel (ex.: thread secundaria no Windows)
 
-    run(interval=args.interval, batch_size=args.batch, max_events=args.max_events)
+    run(
+        interval=args.interval,
+        batch_size=args.batch,
+        max_events=args.max_events,
+        alert_config=args.alert_config,
+    )
     return 0
 
 
